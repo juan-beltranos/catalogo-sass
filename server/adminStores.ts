@@ -1,10 +1,15 @@
 ﻿import { createClient } from "@supabase/supabase-js";
 import WebSocket from "ws";
+import { createHash } from "node:crypto";
 import { SUPER_ADMIN_EMAIL } from "../lib/superAdmin.js";
 
 type Env = Record<string, string | undefined>;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const plans = ["trial", "basic", "pro", "premium", "subscription"];
+// Configuración privada: este módulo solo se ejecuta en el servidor.
+const activationUrl = "https://catalogo-sass.vercel.app/api/activate-subscription";
+const activationSecret = "sbsecretdlocalgo";
+const subscriptionColumns = "plan, registration_type, subscription_status, subscription_end_at, updated_at";
 const checked = <T extends { error: any }>(result: T): T => {
   if (result.error) throw new Error(result.error.message);
   return result;
@@ -33,9 +38,57 @@ export async function adminStoresAction(input: any, authorization?: string, env:
     if (!uuid.test(String(input.storeId || ""))) return { ok: false, status: 400, error: "Tienda inválida." };
     if (action === "update-plan") {
       if (!plans.includes(input.plan)) return { ok: false, status: 400, error: "Plan inválido." };
-      // Cambia la versión sin alterar pagos, origen ni vigencia de la suscripción.
-      const result = await admin.from("subscriptions").update({ plan: input.plan, updated_at: new Date().toISOString() })
-        .eq("store_id", input.storeId).select("plan, subscription_status, subscription_end_at").maybeSingle();
+      const current = await admin.from("subscriptions").select(subscriptionColumns).eq("store_id", input.storeId).maybeSingle();
+      if (current.error) return { ok: false, status: 400, error: current.error.message };
+      if (!current.data) return { ok: false, status: 404, error: "La tienda no tiene una suscripción registrada." };
+      // Guardar dos veces la misma versión no debe registrar otro pago ni extender la vigencia.
+      if (current.data.plan === input.plan && (input.plan === "subscription"
+        ? current.data.registration_type === "paid" && current.data.subscription_status === "active" && Date.parse(current.data.subscription_end_at) > Date.now()
+        : current.data.registration_type === (input.plan === "trial" ? "trial" : "token")))
+        return { ok: true, status: 200, subscription: current.data };
+
+      if (input.plan === "subscription") {
+        const store = await admin.from("stores").select("id, contact_email").eq("id", input.storeId).maybeSingle();
+        if (store.error) return { ok: false, status: 400, error: store.error.message };
+        if (!store.data) return { ok: false, status: 404, error: "Tienda no encontrada." };
+        const email = String(store.data.contact_email || "").trim().toLowerCase();
+        if (!email) return { ok: false, status: 400, error: "La tienda necesita un correo de contacto para activar la suscripción." };
+        // La API identifica por correo. Evita activar otra tienda si hay correos compartidos.
+        const matches = await admin.from("stores").select("id").ilike("contact_email", email.replace(/[%_\\]/g, "\\$&")).limit(2);
+        if (matches.error) return { ok: false, status: 400, error: matches.error.message };
+        if (matches.data?.length !== 1 || matches.data[0].id !== input.storeId)
+          return { ok: false, status: 409, error: "El correo de contacto debe identificar únicamente a esta tienda. Revisa su correo antes de activar la suscripción." };
+        try {
+          const response = await fetch(activationUrl, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${activationSecret}` },
+            // Un ID único por transición permite deduplicar solicitudes simultáneas y reintentos.
+            body: JSON.stringify({ event_id: `admin-${createHash("sha256").update(JSON.stringify([input.storeId, current.data])).digest("hex")}`, email, store_id: input.storeId, amount: 15, currency: "USD" }),
+            signal: AbortSignal.timeout(20000),
+          });
+          const activation = await response.json().catch(() => null);
+          if (!response.ok || !activation?.ok || activation.store_id !== input.storeId)
+            return { ok: false, status: 502, error: "La API no confirmó la activación de esta tienda. Actualiza los datos antes de reintentar." };
+        } catch {
+          return { ok: false, status: 502, error: "No se pudo confirmar la activación. Actualiza los datos para comprobar el estado antes de reintentar." };
+        }
+        const activated = await admin.from("subscriptions").select(subscriptionColumns).eq("store_id", input.storeId).maybeSingle();
+        if (activated.error || !activated.data || activated.data.plan !== "subscription" || activated.data.registration_type !== "paid" || activated.data.subscription_status !== "active" || !(Date.parse(activated.data.subscription_end_at) > Date.now()))
+          return { ok: false, status: 502, error: "No se pudo verificar la suscripción activada. Actualiza los datos antes de reintentar." };
+        return { ok: true, status: 200, subscription: activated.data };
+      }
+
+      const now = new Date();
+      const isTrial = input.plan === "trial";
+      // Restablece los permisos de la versión elegida, sin borrar el historial de pagos.
+      const result = await admin.from("subscriptions").update({
+        plan: input.plan,
+        registration_type: isTrial ? "trial" : "token",
+        subscription_status: isTrial ? "trial" : "active",
+        subscription_end_at: isTrial ? new Date(now.getTime() + 7 * 86400000).toISOString() : "9999-12-31T23:59:59.999Z",
+        ...(isTrial ? { trial_start_at: now.toISOString() } : {}),
+        updated_at: now.toISOString(),
+      }).eq("store_id", input.storeId).select(subscriptionColumns).maybeSingle();
       if (result.error) return { ok: false, status: 400, error: result.error.message };
       if (!result.data) return { ok: false, status: 404, error: "La tienda no tiene una suscripción registrada." };
       return { ok: true, status: 200, subscription: result.data };
