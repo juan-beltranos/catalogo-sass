@@ -1480,7 +1480,7 @@ const CatalogView: React.FC = () => {
           <input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="?Qu? est?s buscando hoy?"
+            placeholder="¿Qué estás buscando hoy?"
             aria-label="Buscar en todo el cat?logo"
             type="search"
             className="w-full h-14 sm:h-16 pl-12 pr-12 rounded-2xl border border-slate-200 bg-white text-[15px] shadow-[0_4px_24px_rgba(15,23,42,0.04)] placeholder:text-slate-400 focus:outline-none focus:ring-2"
